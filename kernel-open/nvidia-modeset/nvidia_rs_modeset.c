@@ -14888,11 +14888,17 @@ static int kms_rebind_vram_entry(struct nv_rs_kms_device *dev,
 			    pte_kind, 0) != 0)
 			goto fail;
 		if (!kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx, &ctx_freed)) {
-			if (!ctx_freed)
-				(void)kms_rm_free_confirmed(dev->h_client,
-							    NV_KMS_H_DEVICE,
-							    h_ctx);
-			entry->unconfirmed_ctxdma_handle = 0;
+			if (!ctx_freed) {
+				/* Keep the handle when the retry free is unconfirmed so
+				 * the shared fail path can still release the ctxdma
+				 * object; clearing it here would orphan the object. */
+				if (kms_rm_free_confirmed(dev->h_client,
+							  NV_KMS_H_DEVICE,
+							  h_ctx))
+					entry->unconfirmed_ctxdma_handle = 0;
+				else
+					entry->unconfirmed_ctxdma_handle = h_ctx;
+			}
 			goto fail;
 		}
 	}
@@ -14906,7 +14912,8 @@ fail:
 	entry->mem.vram_offset = 0;
 	entry->mem.vram_token = 0;
 	entry->mem.rm_ctxdma_handle = 0;
-	entry->unconfirmed_ctxdma_handle = 0;
+	/* Leave unconfirmed_ctxdma_handle intact: the ctxdma-bind failure parks it
+	 * here for deferred release, and every other goto-fail path leaves it 0. */
 	entry->scanout_vram_valid = 0;
 	entry->mem.size = prev_size;
 	entry->mem.page_count = prev_page_count;
@@ -15098,17 +15105,6 @@ static void kms_pm_suspend_device(struct nv_rs_kms_device *dev)
 					    readl(dev->disp_bar0 + 0x004U));
 	}
 
-	if (dev->disp_fe && dev->rm_disp_ready) {
-		writel(0U, dev->disp_fe + 0x10010U);
-		writel(0U, dev->disp_fe + 0x10014U);
-		(void)readl(dev->disp_fe + 0x10014U);
-		usleep_range(200, 500);
-	}
-	if (dev->disp_fe) {
-		iounmap(dev->disp_fe);
-		dev->disp_fe = NULL;
-	}
-
 	h_client = dev->h_client;
 	if (h_client != 0U) {
 		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -15185,6 +15181,25 @@ static void kms_pm_suspend_device(struct nv_rs_kms_device *dev)
 						~dpy_bit;
 				pwr_off_mask &= ~dpy_bit;
 			}
+		}
+		/* Keep FE_PBCLIENT live through the head detach, DSC teardown and
+		 * push-buffer detach above: GSP-RM executes those RPCs against the
+		 * front end, and stopping it first risks the 0xffffff92 teardown RPC
+		 * timeouts the close path avoids (refs #2048). Save, then stop the
+		 * front end only once those operations are done and before the DMA
+		 * backing is freed. */
+		if (dev->disp_fe && dev->rm_disp_ready) {
+			kms_save_disp_instmem(dev->gpu_id,
+					      readl(dev->disp_fe + 0x10010U),
+					      readl(dev->disp_fe + 0x10014U));
+			writel(0U, dev->disp_fe + 0x10010U);
+			writel(0U, dev->disp_fe + 0x10014U);
+			(void)readl(dev->disp_fe + 0x10014U);
+			usleep_range(200, 500);
+		}
+		if (dev->disp_fe) {
+			iounmap(dev->disp_fe);
+			dev->disp_fe = NULL;
 		}
 		/* The deep-S3 teardown stops GSP-RM and cold-boots it again on resume, so
 		 * this session's client is gone for good and its RM bindings are dead.
@@ -15327,10 +15342,15 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 			dev->gpu_id);
 	kms_map_disp_bar0(dev);
 	kms_init_rm_display_session(dev);
-	if (dev->h_client == 0) {
-		dev->rm_disp_ready = false;
-		pr_err("nvidia_rs_modeset: pm resume init failed gpu_id=%u h_client=0, keeping suspended for retry\n",
-		       dev->gpu_id);
+	/* rm_disp_ready is set only when the full session (root client, device,
+	 * subdevice, display objects and channels) initialized; kms_init_rm_display_session()
+	 * stores h_client before those later steps and leaves it set on a partial
+	 * failure, so h_client alone cannot tell a complete session from a partial
+	 * one. Keep suspended for retry unless the whole session came up. */
+	if (!dev->rm_disp_ready) {
+		pr_err("nvidia_rs_modeset: pm resume init incomplete gpu_id=%u h_client=0x%x, keeping suspended for retry\n",
+		       dev->gpu_id, dev->h_client);
+		dev->h_client = 0;
 		return;
 	}
 
