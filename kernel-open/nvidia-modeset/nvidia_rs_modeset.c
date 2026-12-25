@@ -15186,6 +15186,22 @@ static void kms_pm_suspend_device(struct nv_rs_kms_device *dev)
 				pwr_off_mask &= ~dpy_bit;
 			}
 		}
+		/* The deep-S3 teardown stops GSP-RM and cold-boots it again on resume, so
+		 * this session's client is gone for good and its RM bindings are dead.
+		 * Release the session's DMA buffers here: each holds one of the core
+		 * module's per-GPU retention slots (NV_RS_MODESET_MAX_RETAINED_PER_GPU,
+		 * 10 = notifier + core + a CRC and a window push buffer per head on a
+		 * non-C9+ GPU like GA106). Leaving them allocated keeps all ten slots held
+		 * across the cycle, so the resume session's window-channel allocation is
+		 * refused once the budget is exhausted (win=0000, flips fail, black screen
+		 * after wake). dma_free is idempotent (guards os_handle), so the later
+		 * kms_close_device free is a no-op. */
+		nv_rs_modeset_dma_free(&dev->notify_pb);
+		nv_rs_modeset_dma_free(&dev->core_pb);
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
+			nv_rs_modeset_dma_free(&dev->win_pb[i]);
+		}
 		pr_info("nvidia_rs_modeset: pm suspend leaving client 0x%x for GSP teardown\n",
 			h_client);
 		dev->h_client = 0;
