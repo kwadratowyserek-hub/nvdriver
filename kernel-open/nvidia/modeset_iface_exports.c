@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -60,15 +61,77 @@ extern u32 nv_rs_modeset_interface(void);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 void nv_rs_modeset_set_resume_result(u32 gpu_id, int status);
-int nv_rs_modeset_get_resume_result(u32 gpu_id);
-static int nv_rs_modeset_resume_result[32];
+int nv_rs_modeset_resume_tx_begin(u32 gpu_id);
+int nv_rs_modeset_resume_tx_end(u32 gpu_id);
+/* Each in-flight notification owns its result: the modeset callback runs on
+ * the notifying task and reports through nv_rs_modeset_set_resume_result(),
+ * which updates that task's full-GPU-ID transaction rather than a shared
+ * slot indexed by a truncated GPU id. */
+#define NV_RS_MODESET_RESUME_TX_MAX 32
+struct nv_rs_modeset_resume_tx {
+	struct task_struct *task;
+	u32 gpu_id;
+	int status;
+	bool active;
+};
+static DEFINE_SPINLOCK(nv_rs_modeset_resume_tx_lock);
+static struct nv_rs_modeset_resume_tx nv_rs_modeset_resume_tx[NV_RS_MODESET_RESUME_TX_MAX];
+int nv_rs_modeset_resume_tx_begin(u32 gpu_id)
+{
+	struct nv_rs_modeset_resume_tx *tx;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&nv_rs_modeset_resume_tx_lock, flags);
+	for (i = 0; i < NV_RS_MODESET_RESUME_TX_MAX; i++) {
+		tx = &nv_rs_modeset_resume_tx[i];
+		if (!tx->active) {
+			tx->task = current;
+			tx->gpu_id = gpu_id;
+			tx->status = 0;
+			tx->active = true;
+			spin_unlock_irqrestore(&nv_rs_modeset_resume_tx_lock, flags);
+			return 0;
+		}
+	}
+	spin_unlock_irqrestore(&nv_rs_modeset_resume_tx_lock, flags);
+	return -EAGAIN;
+}
 void nv_rs_modeset_set_resume_result(u32 gpu_id, int status)
 {
-	WRITE_ONCE(nv_rs_modeset_resume_result[gpu_id & 0x1fU], status);
+	struct nv_rs_modeset_resume_tx *tx;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&nv_rs_modeset_resume_tx_lock, flags);
+	for (i = 0; i < NV_RS_MODESET_RESUME_TX_MAX; i++) {
+		tx = &nv_rs_modeset_resume_tx[i];
+		if (tx->active && tx->task == current && tx->gpu_id == gpu_id) {
+			tx->status = status;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&nv_rs_modeset_resume_tx_lock, flags);
 }
-int nv_rs_modeset_get_resume_result(u32 gpu_id)
+int nv_rs_modeset_resume_tx_end(u32 gpu_id)
 {
-	return READ_ONCE(nv_rs_modeset_resume_result[gpu_id & 0x1fU]);
+	struct nv_rs_modeset_resume_tx *tx;
+	unsigned long flags;
+	int status = -EIO;
+	int i;
+
+	spin_lock_irqsave(&nv_rs_modeset_resume_tx_lock, flags);
+	for (i = 0; i < NV_RS_MODESET_RESUME_TX_MAX; i++) {
+		tx = &nv_rs_modeset_resume_tx[i];
+		if (tx->active && tx->task == current && tx->gpu_id == gpu_id) {
+			status = tx->status;
+			tx->active = false;
+			tx->task = NULL;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&nv_rs_modeset_resume_tx_lock, flags);
+	return status;
 }
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,

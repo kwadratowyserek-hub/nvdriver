@@ -15854,28 +15854,12 @@ static int kms_pm_resume_device(struct nv_rs_kms_device *dev)
 	kms_dp_adopt_retained_cleanups_locked(dev);
 	mutex_unlock(&nv_rs_kms_lock);
 
-	if (dev->rm_open) {
-		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
-			1, dev->gpu_id, 0xffffffffU, 0,
-			(unsigned long)kms_hotplug_irq_trampoline,
-			(unsigned long)dev, NULL);
-		for (i = 0; i < (int)dev->num_heads &&
-			    i < NV_RS_KMS_MAX_HEADS; i++) {
-			dev->heads[i].vblank_irq_slot =
-				nv_rs_modeset_register_irq_callback(
-					2, dev->gpu_id, (u32)i, 0,
-					(unsigned long)kms_vblank_irq_trampoline,
-					(unsigned long)dev,
-					&dev->heads[i].vblank_irq_armed);
-		}
-	}
-
-	/* Suspend cleared connector_probe_ok/has_physical_connectors; restore
-	 * them before any client commits. Without this the first post-resume
-	 * kms_hw_commit_head() takes the !has_physical_connectors early return
-	 * (a silent success that never reaches the GPU), so Hyprland's atomic
-	 * commit arms a vblank event that never fires and times out on
-	 * flip_done — the black screen after deep-S3 resume. */
+	/* Suspend cleared connector_probe_ok/has_physical_connectors; a resume
+	 * is only complete once physical connector discovery has recovered the
+	 * cache. Otherwise kms_hw_commit_head() would fail every physical
+	 * commit (or, with an empty cache, silently skip the GPU) while the
+	 * resume reported success. Keep pm_suspended set and let the caller's
+	 * display-resume recovery retry the whole session. */
 	{
 		struct nv_rs_kms_connector_info conns[NV_RS_KMS_MAX_CONNECTORS];
 		u32 conn_count = 0;
@@ -15884,9 +15868,19 @@ static int kms_pm_resume_device(struct nv_rs_kms_device *dev)
 		qrc = kms_query_connectors_impl(dev, conns,
 						NV_RS_KMS_MAX_CONNECTORS, &conn_count,
 						true);
-		if (qrc != 0)
-			pr_warn("nvidia_rs_modeset: pm resume connector re-probe failed gpu_id=%u rc=%d\n",
-				dev->gpu_id, qrc);
+		if (qrc != 0) {
+			pr_err("nvidia_rs_modeset: pm resume connector discovery failed gpu_id=%u rc=%d, keeping suspended for retry\n",
+			       dev->gpu_id, qrc);
+			if (dev->h_client != 0U) {
+				if (kms_rm_free_confirmed(dev->h_client, 0, dev->h_client))
+					dev->h_client = 0;
+				else
+					pr_warn("nvidia_rs_modeset: pm resume pending root client 0x%x release unconfirmed, keeping for retry\n",
+						dev->h_client);
+			}
+			kms_pm_resume_clear_ready(dev);
+			return -EIO;
+		}
 	}
 
 	/* Serialize the rebind walk against concurrent kms_free_memory. */
@@ -15934,6 +15928,22 @@ static int kms_pm_resume_device(struct nv_rs_kms_device *dev)
 		}
 	}
 	mutex_unlock(&dev->pm_mem_lock);
+
+	if (dev->rm_open) {
+		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
+			1, dev->gpu_id, 0xffffffffU, 0,
+			(unsigned long)kms_hotplug_irq_trampoline,
+			(unsigned long)dev, NULL);
+		for (i = 0; i < (int)dev->num_heads &&
+			    i < NV_RS_KMS_MAX_HEADS; i++) {
+			dev->heads[i].vblank_irq_slot =
+				nv_rs_modeset_register_irq_callback(
+					2, dev->gpu_id, (u32)i, 0,
+					(unsigned long)kms_vblank_irq_trampoline,
+					(unsigned long)dev,
+					&dev->heads[i].vblank_irq_armed);
+		}
+	}
 
 	dev->pm_suspended = false;
 	pr_info("nvidia_rs_modeset: pm resume gpu_id=%u mem total=%u ok=%u fail=%u h_client=0x%x display=%u\n",

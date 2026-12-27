@@ -26,8 +26,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_client: bool);
     fn nv_rs_rmapi_os_free_pages(token: u64);
-    fn nv_rs_modeset_set_resume_result(gpu_id: u32, status: i32);
-    fn nv_rs_modeset_get_resume_result(gpu_id: u32) -> i32;
+    fn nv_rs_modeset_resume_tx_begin(gpu_id: u32) -> i32;
+    fn nv_rs_modeset_resume_tx_end(gpu_id: u32) -> i32;
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -710,12 +710,15 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) -> i32 {
             irqs_mut().set_gpu_suspended(gpu_id & 0x1f, false);
             reg_mut().callbacks().map_or(0, |cb| cb.resume)
         };
-        nv_rs_modeset_set_resume_result(gpu_id, 0);
-        if resume_fn != 0 {
-            let cb: extern "C" fn(u32) = core::mem::transmute(resume_fn);
-            cb(gpu_id);
+        if resume_fn == 0 {
+            return 0;
         }
-        nv_rs_modeset_get_resume_result(gpu_id)
+        if nv_rs_modeset_resume_tx_begin(gpu_id) != 0 {
+            return -5; /* -EIO */
+        }
+        let cb: extern "C" fn(u32) = core::mem::transmute(resume_fn);
+        cb(gpu_id);
+        nv_rs_modeset_resume_tx_end(gpu_id)
     }
 }
 
