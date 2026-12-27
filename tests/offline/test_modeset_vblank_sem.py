@@ -222,6 +222,7 @@ struct nv_rs_kms_device {
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     struct list_head vblank_sem_list;
     atomic_t vblank_sem_count;
+    atomic_t vblank_sem_failed_count;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     u32 num_heads, h_client;
     bool has_physical_connectors;
@@ -255,6 +256,7 @@ struct nv_rs_kms_vblank_sem {
     struct nv_rs_kms_device *kms_dev;
     struct nv_rs_kms_memory *mem;
     volatile struct nv_rs_kms_vblank_sem_data_one_head *data;
+    bool failed;
     u32 device_handle;
     u32 disp_handle;
     u32 handle;

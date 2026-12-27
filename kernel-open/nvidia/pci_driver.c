@@ -60,7 +60,7 @@ extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
-extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
+extern void nv_rs_modeset_notify_suspend(u32 gpu_id, u32 preserve_session);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 extern bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 
@@ -704,7 +704,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return -EBUSY;
     }
 
-    nv_rs_modeset_notify_suspend(gpu_id);
+    nv_rs_modeset_notify_suspend(gpu_id, 0u);
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id, false)
@@ -1018,7 +1018,7 @@ static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, 
 
     if (!nv_rs_pm_can_save(pdev, owner))
         return false;
-    nv_rs_modeset_notify_suspend(gpu_id);
+    nv_rs_modeset_notify_suspend(gpu_id, 1u);
     error = nv_rs_ga10x_sleep_save(gpu_id, hibernate);
     if (error) {
         /* the teardown stops the display again, unless it is refused and the GPU runs on */

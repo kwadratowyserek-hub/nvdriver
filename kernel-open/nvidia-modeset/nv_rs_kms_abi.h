@@ -78,7 +78,7 @@ struct nv_rs_modeset_gpu_info {
 };
 
 struct nv_rs_modeset_callbacks {
-	void (*suspend)(u32 gpu_id);
+	void (*suspend)(u32 gpu_id, u32 preserve_session);
 	void (*resume)(u32 gpu_id);
 	void (*remove)(u32 gpu_id);
 	void (*probe)(const struct nv_rs_modeset_gpu_info *gpu_info);

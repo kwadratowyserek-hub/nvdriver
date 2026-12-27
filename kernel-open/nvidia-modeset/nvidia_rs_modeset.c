@@ -1055,6 +1055,7 @@ struct nv_rs_kms_device {
 	/* nv_rs_kms_vblank_sem.dev_link, under nv_rs_kms_lock */
 	struct list_head vblank_sem_list;
 	atomic_t vblank_sem_count;
+	atomic_t vblank_sem_failed_count;
 	struct nv_rs_modeset_dma_buf notify_pb;
 	u64 bar1_revoke_epoch;
 	struct ida fb_slot_ida;
@@ -1597,6 +1598,7 @@ struct nv_rs_kms_vblank_sem {
 	struct nv_rs_kms_device *kms_dev;
 	struct nv_rs_kms_memory *mem;
 	volatile struct nv_rs_kms_vblank_sem_data_one_head *data;
+	bool failed;
 	u32 device_handle;
 	u32 disp_handle;
 	u32 handle;
@@ -1933,12 +1935,13 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	nv_rs_modeset_revoke_gpu_devices(gpu_id);
 }
 
-static void nv_rs_ms_cb_suspend(u32 gpu_id)
+static void nv_rs_ms_cb_suspend(u32 gpu_id, u32 preserve_session)
 {
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_suspend)
 		nv_rs_drm_cbs.gpu_suspend(gpu_id);
-	kms_pm_suspend_gpu(gpu_id);
+	if (!preserve_session)
+		kms_pm_suspend_gpu(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
@@ -2421,9 +2424,9 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
 
-					if (nv_rs_modeset_dma_alloc(dev->gpu_id,
-								    NVDISP_PB_RING_BYTES,
-								    &dev->win_pb[h]) != 0)
+					if (kms_dma_reuse_or_alloc(dev->gpu_id,
+								   NVDISP_PB_RING_BYTES,
+								   &dev->win_pb[h]) != 0)
 						break;
 					if (nv_rs_modeset_gsp_register_mem(
 						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
@@ -3991,9 +3994,10 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev)
 	return dev->gpu_id == 0 ? dev->num_heads : 1;
 }
 
-static int kms_query_connectors(struct nv_rs_kms_device *dev,
-				struct nv_rs_kms_connector_info *out_conns,
-				u32 max_conns, u32 *out_count)
+static int kms_query_connectors_impl(struct nv_rs_kms_device *dev,
+				     struct nv_rs_kms_connector_info *out_conns,
+				     u32 max_conns, u32 *out_count,
+				     bool commit_lock_held)
 {
 	u32 supported_mask = 0;
 	u32 connected_mask = 0;
@@ -4190,7 +4194,8 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			/* Latch under commit_lock so an SST commit cannot skip
 			 * DP_CONFIG_STREAM and then lose RM auto-watermarks.
 			 * Heads already attached in automatic mode keep that mode. */
-			mutex_lock(&dev->commit_lock);
+			if (!commit_lock_held)
+				mutex_lock(&dev->commit_lock);
 			for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
 				if (dev->heads[h].hw_active ||
 				    dev->heads[h].hw_detach_pending ||
@@ -4203,7 +4208,8 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				(void)kms_enable_dp_manual_mode_gsp(dev);
 			else
 				pr_warn("nvidia_rs_modeset: skip SET_MANUAL_DISPLAYPORT at probe; a head is already attached in automatic DP\n");
-			mutex_unlock(&dev->commit_lock);
+			if (!commit_lock_held)
+				mutex_unlock(&dev->commit_lock);
 		}
 		for (bit = 0; bit < 32U; bit++) {
 			id = 1U << bit;
@@ -4234,6 +4240,14 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 
 	*out_count = count;
 	return 0;
+}
+
+static int kms_query_connectors(struct nv_rs_kms_device *dev,
+				struct nv_rs_kms_connector_info *out_conns,
+				u32 max_conns, u32 *out_count)
+{
+	return kms_query_connectors_impl(dev, out_conns, max_conns, out_count,
+					 false);
 }
 
 static struct mutex *kms_dp_aux_mutex(struct nv_rs_kms_device *dev, u32 dpy_id)
@@ -8349,10 +8363,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		return -EIO;
 	}
 
-	if (have_surface && dev->caps.window_channel_class >= 0xc97eU &&
-	    kms_scanout_vram_unresolved(commit->primary_mem)) {
-		pr_warn_ratelimited("nvidia_rs_modeset: head %u flip not programmed: no video memory address\n",
-				    head);
+	if (have_surface &&
+	    (kms_scanout_vram_unresolved(commit->primary_mem) ||
+	     (dev->caps.window_channel_class < 0xc97eU && commit->primary_mem &&
+	      (commit->primary_mem->rm_ctxdma_handle == 0U ||
+	       READ_ONCE(commit->primary_mem->bar1_revoked))))) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u flip not programmed: %s\n",
+				    head,
+				    kms_scanout_vram_unresolved(commit->primary_mem) ?
+				    "no video memory address" : "scanout memory unbound");
 		return -EIO;
 	}
 
@@ -10087,6 +10106,28 @@ static void kms_vblank_sem_detach_bar1_revoker(struct nv_rs_kms_vblank_sem *s)
 	mutex_unlock(&s->mem->bar1_revoke_lock);
 }
 
+/* Imported VRAM cannot be rebound after a deep-S3 GPU reset. Detach any
+ * vblank-semaphore controls using it and record the loss so ACCEL reports it. */
+static void kms_vblank_sem_fail_imported(struct nv_rs_kms_device *dev,
+					 struct nv_rs_kms_memory *mem)
+{
+	struct nv_rs_kms_vblank_sem *s, *tmp;
+
+	if (!dev || !mem)
+		return;
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry_safe(s, tmp, &dev->vblank_sem_list, dev_link) {
+		if (s->mem != mem)
+			continue;
+		s->data = NULL;
+		s->failed = true;
+		list_del_init(&s->dev_link);
+		atomic_dec(&dev->vblank_sem_count);
+		atomic_inc(&dev->vblank_sem_failed_count);
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 /* Stock nvEvoDisableVblankSemControl; caller holds f->lock. A control is on the device list
  * from its publication until here, also after a BAR1 revocation cleared s->data; a handle an
  * ENABLE has only reserved is not. */
@@ -10103,6 +10144,8 @@ static void kms_vblank_sem_free(struct nv_rs_kms_vblank_sem *s)
 		list_del_init(&s->dev_link);
 		atomic_dec(&dev->vblank_sem_count);
 	}
+	if (s->failed)
+		atomic_dec(&dev->vblank_sem_failed_count);
 	mutex_unlock(&nv_rs_kms_lock);
 	list_del(&s->file_link);
 	kms_vblank_sem_detach_bar1_revoker(s);
@@ -14470,8 +14513,9 @@ static long nv_rs_modeset_disable_vblank_sem_control(struct nv_rs_modeset_file *
 	if (kms_vblank_sem_disp_locked(f, req[0], req[1])) {
 		s = kms_vblank_sem_find_locked(f, req[0], req[1], req[2]);
 		/* A handle an ENABLE has only reserved (dev_link not linked yet) is not
-		 * valid until that ENABLE returns. */
-		if (s && !list_empty(&s->dev_link)) {
+		 * valid until that ENABLE returns. A failed control was detached from
+		 * dev_link by resume and still needs its file handle released here. */
+		if (s && (s->failed || !list_empty(&s->dev_link))) {
 			kms_vblank_sem_free(s);
 			rc = 0;
 		}
@@ -14503,14 +14547,18 @@ static long nv_rs_modeset_accel_vblank_sem_controls(struct nv_rs_modeset_file *f
 		    nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */))) {
 		kdev = dev->kms_dev;
 		mutex_lock(&nv_rs_kms_lock);
-		for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
-			if (!(req[2] & (1u << h)))
-				continue;
-			list_for_each_entry(s, &kdev->vblank_sem_list, dev_link)
-				kms_vblank_sem_write(s, h, kms_head_vblank_count(&kdev->heads[h]), true);
+		if (atomic_read(&kdev->vblank_sem_failed_count) > 0) {
+			rc = -EIO;
+		} else {
+			for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+				if (!(req[2] & (1u << h)))
+					continue;
+				list_for_each_entry(s, &kdev->vblank_sem_list, dev_link)
+					kms_vblank_sem_write(s, h, kms_head_vblank_count(&kdev->heads[h]), true);
+			}
+			rc = 0;
 		}
 		mutex_unlock(&nv_rs_kms_lock);
-		rc = 0;
 	}
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -14921,7 +14969,8 @@ fail:
 		mem_freed = kms_rm_free_confirmed(dev->h_client,
 						  NV_KMS_H_DEVICE,
 						  entry->mem.rm_mem_handle);
-		entry->mem.rm_mem_handle = 0;
+		if (mem_freed)
+			entry->mem.rm_mem_handle = 0;
 	}
 	if (slot_new && mem_freed) {
 		ida_free(&dev->fb_slot_ida, slot);
@@ -15316,6 +15365,48 @@ static void kms_pm_suspend_device(struct nv_rs_kms_device *dev)
 		dev->gpu_id, h_client, dev->pm_suspended ? 1U : 0U);
 }
 
+static bool kms_pm_resume_session_ready(const struct nv_rs_kms_device *dev)
+{
+	int i;
+
+	if (!dev || !dev->rm_disp_ready || dev->h_client == 0U)
+		return false;
+	if (dev->caps.display_present && dev->caps.bar0_phys != 0 &&
+	    !dev->disp_bar0)
+		return false;
+	if (dev->core_ch_ready) {
+		if (!dev->hw_channels_ready)
+			return false;
+		for (i = 0; i < (int)dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+			if (!dev->win_ready[i])
+				return false;
+		}
+	} else if (dev->caps.display_present &&
+		   dev->caps.core_channel_class != 0 &&
+		   dev->caps.window_channel_class != 0) {
+		return false;
+	}
+	return true;
+}
+
+static void kms_pm_resume_clear_ready(struct nv_rs_kms_device *dev)
+{
+	int i;
+
+	dev->rm_disp_ready = false;
+	dev->core_ch_ready = false;
+	dev->hw_channels_ready = false;
+	dev->notify_ready = false;
+	dev->core_put = 0;
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		dev->win_ready[i] = false;
+		dev->cursor_ready[i] = false;
+		dev->win_put[i] = 0;
+		dev->heads[i].crc_notifier_ready = false;
+		dev->heads[i].crc_notifier_ctxdma = 0;
+	}
+}
+
 static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry;
@@ -15327,6 +15418,20 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 	if (!dev || !dev->pm_suspended)
 		return;
 	INIT_LIST_HEAD(&retained_mem);
+
+	/* A previous resume may have kept a root client whose release was not
+	 * confirmed. Do not let kms_init_rm_display_session() overwrite that
+	 * handle; finish its cleanup first and only then retry the session. */
+	if (dev->h_client != 0U) {
+		if (!kms_rm_free_confirmed(dev->h_client, 0, dev->h_client)) {
+			pr_warn("nvidia_rs_modeset: pm resume root client 0x%x release unconfirmed, keeping suspended\n",
+				dev->h_client);
+			kms_pm_resume_clear_ready(dev);
+			return;
+		}
+		dev->h_client = 0;
+		kms_pm_resume_clear_ready(dev);
+	}
 
 	/* Release retained sysmem entries before session init so the early
 	 * h_client==0 return cannot leak their page pins. */
@@ -15342,15 +15447,24 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 			dev->gpu_id);
 	kms_map_disp_bar0(dev);
 	kms_init_rm_display_session(dev);
-	/* rm_disp_ready is set only when the full session (root client, device,
-	 * subdevice, display objects and channels) initialized; kms_init_rm_display_session()
-	 * stores h_client before those later steps and leaves it set on a partial
-	 * failure, so h_client alone cannot tell a complete session from a partial
-	 * one. Keep suspended for retry unless the whole session came up. */
-	if (!dev->rm_disp_ready) {
-		pr_err("nvidia_rs_modeset: pm resume init incomplete gpu_id=%u h_client=0x%x, keeping suspended for retry\n",
-		       dev->gpu_id, dev->h_client);
-		dev->h_client = 0;
+	/* rm_disp_ready alone does not cover missing channels; also verify the
+	 * required BAR0 mapping, Core/Window channels and every exposed Window
+	 * before letting commits run. Keep pm_suspended set on failure so a later
+	 * resume retries after releasing whatever root/children were created. */
+	if (!kms_pm_resume_session_ready(dev)) {
+		pr_err("nvidia_rs_modeset: pm resume init incomplete gpu_id=%u h_client=0x%x rm_ready=%u core=%u hw=%u bar0=%u, keeping suspended for retry\n",
+		       dev->gpu_id, dev->h_client, dev->rm_disp_ready ? 1U : 0U,
+		       dev->core_ch_ready ? 1U : 0U,
+		       dev->hw_channels_ready ? 1U : 0U,
+		       dev->disp_bar0 ? 1U : 0U);
+		if (dev->h_client != 0U) {
+			if (kms_rm_free_confirmed(dev->h_client, 0, dev->h_client))
+				dev->h_client = 0;
+			else
+				pr_warn("nvidia_rs_modeset: pm resume partial root client 0x%x release unconfirmed, keeping for retry\n",
+					dev->h_client);
+		}
+		kms_pm_resume_clear_ready(dev);
 		return;
 	}
 
@@ -15385,8 +15499,9 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 		u32 conn_count = 0;
 		int qrc;
 
-		qrc = kms_query_connectors(dev, conns,
-					   NV_RS_KMS_MAX_CONNECTORS, &conn_count);
+		qrc = kms_query_connectors_impl(dev, conns,
+						NV_RS_KMS_MAX_CONNECTORS, &conn_count,
+						true);
 		if (qrc != 0)
 			pr_warn("nvidia_rs_modeset: pm resume connector re-probe failed gpu_id=%u rc=%d\n",
 				dev->gpu_id, qrc);
@@ -15409,6 +15524,7 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 			mutex_lock(&entry->mem.bar1_lock);
 			entry->mem.bar1_revoked = true;
 			mutex_unlock(&entry->mem.bar1_lock);
+			kms_vblank_sem_fail_imported(dev, &entry->mem);
 			continue;
 		}
 		if (entry->mem.is_vidmem) {
@@ -15431,6 +15547,8 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 			mutex_lock(&entry->mem.bar1_lock);
 			entry->mem.bar1_revoked = true;
 			mutex_unlock(&entry->mem.bar1_lock);
+			if (entry->mem.is_vidmem)
+				kms_vblank_sem_fail_imported(dev, &entry->mem);
 		}
 	}
 	mutex_unlock(&dev->pm_mem_lock);

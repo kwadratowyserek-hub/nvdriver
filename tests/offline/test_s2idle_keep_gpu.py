@@ -63,7 +63,7 @@ static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; assert(!stopped); retur
 static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped; }
 #define NV_RS_PM_QUARANTINE_NONE 0
 static bool asleep; static int save_result, d3_error, power_error, restore_error, displays;
-static void nv_rs_modeset_notify_suspend(u32 id) { (void)id; --displays; }
+static void nv_rs_modeset_notify_suspend(u32 id, u32 preserve) { (void)id; (void)preserve; --displays; }
 static void nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; }
 static bool saved_for_hibernation, nv_rs_pm_image_made; static int reserved;
 static void nv_rs_ga10x_sleep_reserve(u32 id, bool reserve) { (void)id; reserved = reserve; }

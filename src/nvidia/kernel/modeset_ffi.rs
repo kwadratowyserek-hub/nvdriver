@@ -683,7 +683,7 @@ pub unsafe extern "C" fn nv_rs_modeset_retire_gpu(gpu_id: u32) -> bool {
 /// Dispatches `nvidia_modeset_callbacks_t::suspend` matching `nv-modeset-interface.c`
 /// and marks the GPU suspended in `DISP_IRQS`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_notify_suspend(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_modeset_notify_suspend(gpu_id: u32, preserve_session: u32) {
     unsafe {
         let suspend_fn = {
             let _guard = LockGuard::acquire();
@@ -691,8 +691,8 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_suspend(gpu_id: u32) {
             reg_mut().callbacks().map_or(0, |cb| cb.suspend)
         };
         if suspend_fn != 0 {
-            let cb: extern "C" fn(u32) = core::mem::transmute(suspend_fn);
-            cb(gpu_id);
+            let cb: extern "C" fn(u32, u32) = core::mem::transmute(suspend_fn);
+            cb(gpu_id, preserve_session);
         }
     }
 }
