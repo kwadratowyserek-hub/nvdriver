@@ -4374,6 +4374,7 @@ struct nv_rs_kms_head_state {{
 }};
 struct nv_rs_kms_device {{
     bool rm_open; u32 gpu_id;
+    bool pm_suspended;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
     int commit_lock; u32 h_client;
@@ -4412,6 +4413,9 @@ static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
 static int mock_validate_mode_rc = 0;
 static u32 core_idle_waits, hdmi_packet_calls, audio_enable_calls, audio_enable_idle_waits;
+static u32 hdmi_packet_log[8], hdmi_packet_log_n, hdmi_packet_dpy;
+static u32 hdmi_avi_waits, hdmi_packets_at_audio_enable;
+static bool hdmi_gcp_mute, hdmi_gcp_10bpc;
 static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static struct nv_rs_modeset_dma_buf *win_pb_watch;
 static struct {{ u32 m, d, put; }} win_log[32]; /* put: the PUT that covers the method */
@@ -4510,19 +4514,29 @@ static void __attribute__((unused)) kms_send_hdmi_packets_gsp(struct nv_rs_kms_d
     assert(core_idle_waits == ++hdmi_packet_calls);
 }}
 static u32 __attribute__((unused)) kms_set_hdmi_gcp_gsp(struct nv_rs_kms_device *d, u32 dpy, bool mute, bool is_10bpc) {{
-    (void)d; (void)dpy; (void)mute; (void)is_10bpc;
+    assert(d && dpy != 0U);
     hdmi_packet_calls++;
+    hdmi_packet_dpy = dpy;
+    hdmi_gcp_mute = mute;
+    hdmi_gcp_10bpc = is_10bpc;
+    if (hdmi_packet_log_n < 8U)
+        hdmi_packet_log[hdmi_packet_log_n++] = 2U;
     return 0U;
 }}
 static u32 __attribute__((unused)) kms_send_hdmi_avi_gsp(struct nv_rs_kms_device *d, u32 dpy) {{
-    (void)d; (void)dpy;
+    assert(d && dpy != 0U);
     hdmi_packet_calls++;
+    hdmi_packet_dpy = dpy;
+    hdmi_avi_waits = core_idle_waits;
+    if (hdmi_packet_log_n < 8U)
+        hdmi_packet_log[hdmi_packet_log_n++] = 1U;
     return 0U;
 }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{
     (void)d; (void)head; (void)hs; (void)c;
     audio_enable_calls++;
     audio_enable_idle_waits = core_idle_waits;
+    hdmi_packets_at_audio_enable = hdmi_packet_calls;
 }}
 static int __attribute__((unused)) kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
     (void)d; (void)dpy;
@@ -4605,6 +4619,14 @@ int main(void) {{
     dev.caps.max_sors = 4U;
     dev.disp_bar0 = bar0;
     dev.core_pb.cpu_va = &pb;
+
+    /* A suspended display session must not report a physical commit as success. */
+    dev.pm_suspended = true;
+    dev.has_physical_connectors = false;
+    memset(&c, 0, sizeof(c));
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    dev.pm_suspended = false;
+    dev.has_physical_connectors = true;
 
     /* 1. C21bw: Live C77D DSC head rejects 2,147,484 kHz with -EINVAL BEFORE detaching
      * active head or calling link training; 2,147,483 kHz passes cleanly! */
@@ -5005,6 +5027,9 @@ int main(void) {{
     c.enable = 1U;
     assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 2U && core_idle_waits == 1U);
     assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 2U && core_idle_waits == 1U);
+    assert(hdmi_packet_log_n == 2U && hdmi_packet_log[0] == 1U && hdmi_packet_log[1] == 2U);
+    assert(hdmi_packet_dpy == c.dpy_id && !hdmi_gcp_mute && !hdmi_gcp_10bpc);
+    assert(hdmi_avi_waits == 1U && hdmi_packets_at_audio_enable == 2U);
 
     /* DP modeset with audio on GSP-RM waits for Core idle before enabling audio (no HDMI packets);
      * DP modeset without audio, fast flips, and pre-GSP commits skip the Core-idle wait. */
@@ -6797,6 +6822,7 @@ struct nv_rs_kms_device {{
     int commit_lock;
     bool removing;
     bool rm_open; u32 gpu_id;
+    bool pm_suspended;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;

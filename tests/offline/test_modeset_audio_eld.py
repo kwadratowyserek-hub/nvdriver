@@ -270,14 +270,14 @@ int main(void)
     call_count = 0;
     kms_audio_disable_head(&dev, &hs, false);
     assert(!hs.hw_audio_active);
-    /* HDMI disable: invalidate ELD, then mute via GCP + HDMI mutestream. */
-    assert(call_count == 3);
+    /* HDMI disable: invalidate ELD, then mute only the audio stream. GCP Set_AVMUTE
+     * is link-wide and must not blank a still-active video head. */
+    assert(call_count == 2);
     assert(calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
     assert(rd32(calls[0].payload + 0x08) == 0U);
     assert(rd32(calls[0].payload + 0x70) == 0U); /* PD=0, ELDV=0 */
-    assert(calls[1].cmd == NV0073_CMD_SPECIFIC_SET_OD_PACKET); /* GCP mute */
-    assert(calls[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
-    assert(calls[2].payload[8] == 1U);
+    assert(calls[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
+    assert(calls[1].payload[8] == 1U);
 
     /* 3. Test DP enable + pre-modeset disable sequence. */
     commit.dpy_id = 0x00000200U;
@@ -355,10 +355,9 @@ int main(void)
     fail_cmd = 0U;
     call_count = 0;
     kms_audio_disable_head(&dev, &hs, false);
-    /* ELD already cleared, so the retry mutes via GCP then HDMI mutestream. */
-    assert(call_count == 2);
-    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_OD_PACKET); /* GCP mute */
-    assert(calls[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && calls[1].payload[8] == 1U);
+    /* ELD already cleared, so the retry sends only HDMI mutestream. */
+    assert(call_count == 1);
+    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && calls[0].payload[8] == 1U);
     assert(hs.hw_audio_cleanup_mask == 0U && hs.hw_audio_cleanup_dpy_id == 0U);
 
     /* 7. Live ELD refresh failure on active HDMI preserves ELD + mute cleanup bits. */
@@ -408,10 +407,9 @@ int main(void)
     assert(!dev.heads[1].hw_audio_active);
     assert(pm_refcount == 0 && hda_puts == 1);
     /* ELD skipped due to failed HDA resume -> ELD cleanup bit retained; the HDMI
-     * mute (GCP + mutestream) still ran. */
-    assert(call_count == 2);
-    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_OD_PACKET); /* GCP mute */
-    assert(calls[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
+     * stream mute still ran, without link-wide GCP AVMUTE. */
+    assert(call_count == 1);
+    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
     assert(dev.heads[1].hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
     assert(dev.heads[1].hw_audio_cleanup_dpy_id == 0x00000100U);
 

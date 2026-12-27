@@ -59,6 +59,17 @@ extern void nv_rs_modeset_close_gpu_reset_aware(u32 gpu_id, void *sp, u8 reset_a
 extern u32 nv_rs_modeset_interface(void);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
+void nv_rs_modeset_set_resume_result(u32 gpu_id, int status);
+int nv_rs_modeset_get_resume_result(u32 gpu_id);
+static int nv_rs_modeset_resume_result[32];
+void nv_rs_modeset_set_resume_result(u32 gpu_id, int status)
+{
+	WRITE_ONCE(nv_rs_modeset_resume_result[gpu_id & 0x1fU], status);
+}
+int nv_rs_modeset_get_resume_result(u32 gpu_id)
+{
+	return READ_ONCE(nv_rs_modeset_resume_result[gpu_id & 0x1fU]);
+}
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
                                                u32 head_or_dpy_mask,
@@ -1055,6 +1066,7 @@ EXPORT_SYMBOL(nv_rs_modeset_close_gpu_reset_aware);
 EXPORT_SYMBOL(nv_rs_modeset_interface);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
+EXPORT_SYMBOL(nv_rs_modeset_set_resume_result);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);

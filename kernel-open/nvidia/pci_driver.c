@@ -63,7 +63,7 @@ extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id, u32 preserve_session);
-extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+extern int nv_rs_modeset_notify_resume(u32 gpu_id);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -913,7 +913,11 @@ static int nv_rs_pm_do_resume(struct device *dev)
     (void)pm_runtime_set_active(dev);
     pm_runtime_enable(dev);
     /* Notify modeset after GPU and runtime engines are restored (nv.c:4590). */
-    nv_rs_modeset_notify_resume(gpu_id);
+    error = nv_rs_modeset_notify_resume(gpu_id);
+    if (error) {
+        dev_err(dev, "display session did not resume after PM resume (%d)\n", error);
+        return -EIO;
+    }
     return 0;
 }
 
@@ -1029,8 +1033,12 @@ static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, 
     error = nv_rs_ga10x_sleep_save(gpu_id, hibernate);
     if (error) {
         /* the teardown stops the display again, unless it is refused and the GPU runs on */
-        nv_rs_modeset_notify_resume(gpu_id);
+        int display_error = nv_rs_modeset_notify_resume(gpu_id);
+
         dev_warn(&pdev->dev, "video memory not saved (%d): the sleep ends the programs that use the GPU\n", error);
+        if (display_error)
+            dev_warn(&pdev->dev, "display session did not resume after failed video memory save (%d)\n",
+                     display_error);
     }
     return error == 0;
 }
@@ -1047,7 +1055,13 @@ static int nv_rs_pm_restore_saved(struct device *dev, struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
     if (nv_rs_ga10x_sleep_restore(gpu_id, true) == 0) {
-        nv_rs_modeset_notify_resume(gpu_id);
+        int error = nv_rs_modeset_notify_resume(gpu_id);
+
+        if (error) {
+            dev_err(dev, "display session did not resume after restoring GPU state (%d)\n",
+                    error);
+            return -EIO;
+        }
         return 0;
     }
     dev_err(dev, "the saved GPU state did not return: restarting the GPU without its programs\n");
@@ -1491,8 +1505,14 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (was_revoked)
             nv_rs_rmapi_engine_events_later();
         nv_rs_gpu_pm_runtime_resume_finish(gpu);
-        if (flags & NV_RS_PM_RESUME_FROM_SYSTEM)
-            nv_rs_modeset_notify_resume(gpu_id);
+        if (flags & NV_RS_PM_RESUME_FROM_SYSTEM) {
+            error = nv_rs_modeset_notify_resume(gpu_id);
+            if (error) {
+                dev_err(dev, "display session did not resume after runtime PM resume (%d)\n",
+                        error);
+                return -EIO;
+            }
+        }
     }
     return 0;
 }

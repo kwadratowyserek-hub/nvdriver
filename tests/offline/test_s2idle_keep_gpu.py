@@ -62,9 +62,9 @@ static bool nv_rs_uvm_gpu_in_use(u32 id) { assert(id == 0x100 && (gate_closed ||
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; assert(!stopped); return lost ? -EIO : 0; }
 static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped; }
 #define NV_RS_PM_QUARANTINE_NONE 0
-static bool asleep; static int save_result, d3_error, power_error, restore_error, displays;
+static bool asleep; static int save_result, d3_error, power_error, restore_error, displays, display_resume_result;
 static void nv_rs_modeset_notify_suspend(u32 id, u32 preserve) { (void)id; (void)preserve; --displays; }
-static void nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; }
+static int nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; return display_resume_result; }
 static bool saved_for_hibernation, nv_rs_pm_image_made; static int reserved;
 static void nv_rs_ga10x_sleep_reserve(u32 id, bool reserve) { (void)id; reserved = reserve; }
 static bool gets_idle, mappings_away, channels_off, diagnostic_held, late_save, kept, gone; static int quiesces;
@@ -129,7 +129,7 @@ static int nv_rs_pm_do_resume(struct device *d) { (void)d; assert(gate_closed); 
 MAIN = r"""
 static void reset(void) {
     s2idle_keep_gpu = 1; active = in_use = bound = true; supplied = 1; suspended = lost = stopped = false;
-    sleep_save_vram = asleep = false; save_result = d3_error = power_error = restore_error = displays = 0;
+    sleep_save_vram = asleep = false; save_result = d3_error = power_error = restore_error = displays = display_resume_result = 0;
     late_save = kept = channels_off = mappings_away = gone = false;
     pm_suspend_target_state = PM_SUSPEND_TO_IDLE; saves = save_error = teardowns = resumes = slept = 0;
     gate_error = 0; gate_closed = false; gate_timeouts = nv_rs_pm_gate_timeouts; boosts_paused = false; boost_calls = 0;
@@ -219,6 +219,10 @@ int main(void) {
     assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == 0 && saves == 0);
     assert(nv_rs_pmops_resume_noirq(&pdev.dev) == 0 && pdev.state_saved);
     assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !asleep && teardowns == 0 && resumes == 0 && displays == 0 && !gate_closed);
+    /* the GPU state returns, but the display session does not: fail with the gate still closed */
+    reset(); sleep_save_vram = true; supplied = 0; display_resume_result = -EIO;
+    assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep && gate_closed);
+    assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && !asleep && gate_closed && displays == 0);
     /* not without a program, and not when the save fails */
     TORN_DOWN((sleep_save_vram = true, supplied = 0, in_use = false));
     TORN_DOWN((sleep_save_vram = true, supplied = 0, save_result = -EIO));

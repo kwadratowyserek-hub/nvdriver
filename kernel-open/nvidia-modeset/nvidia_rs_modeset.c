@@ -64,6 +64,7 @@ extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
+extern void nv_rs_modeset_set_resume_result(u32 gpu_id, int status);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
@@ -1071,7 +1072,6 @@ struct nv_rs_kms_device {
 	/* nv_rs_kms_vblank_sem.dev_link, under nv_rs_kms_lock */
 	struct list_head vblank_sem_list;
 	atomic_t vblank_sem_count;
-	atomic_t vblank_sem_failed_count;
 	struct nv_rs_modeset_dma_buf notify_pb;
 	u32 notify_slot; /* the 16-byte notifier of the next synchronous core update (kms_core_update_sync) */
 	u64 bar1_revoke_epoch;
@@ -1982,7 +1982,7 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 
 static void kms_revoke_bar1(u32 gpu_id, bool include_static);
 static void kms_pm_suspend_gpu(u32 gpu_id);
-static void kms_pm_resume_gpu(u32 gpu_id);
+static int kms_pm_resume_gpu(u32 gpu_id);
 
 /*
  * The GPU goes (nvidia_rs's removal, before it waits for this GPU's modeset opens to be given back). No new reference
@@ -2018,9 +2018,12 @@ static void nv_rs_ms_cb_suspend(u32 gpu_id, u32 preserve_session)
 
 static void nv_rs_ms_cb_resume(u32 gpu_id)
 {
+	int rc;
+
 	down_read(&nv_rs_drm_lifecycle_rwsem);
-	kms_pm_resume_gpu(gpu_id);
-	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_resume)
+	rc = kms_pm_resume_gpu(gpu_id);
+	nv_rs_modeset_set_resume_result(gpu_id, rc);
+	if (rc == 0 && nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_resume)
 		nv_rs_drm_cbs.gpu_resume(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
@@ -5878,7 +5881,8 @@ static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
 			mask &= ~NV_KMS_AUDIO_CLEANUP_DP_DISABLE;
 	} else if (conn_type == NV_RS_KMS_CONN_HDMI) {
 		if (mask & NV_KMS_AUDIO_CLEANUP_MUTE) {
-			(void)kms_set_hdmi_gcp_gsp(dev, dpy_id, true, false);
+			/* Set_AVMUTE blanks the link's video; mute only the audio
+			 * stream so a still-active video head stays visible. */
 			if (kms_set_hdmi_audio_mute_gsp(dev, dpy_id, true) == 0U)
 				mask &= ~NV_KMS_AUDIO_CLEANUP_MUTE;
 		}
@@ -8371,6 +8375,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u32 crop_xy = 0U, crop_wh = 0U;
 	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface;
 
+	if (dev->pm_suspended)
+		return -EIO;
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
 	if (!dev->disp_bar0 || !dev->has_physical_connectors)
@@ -10432,7 +10438,8 @@ static void kms_vblank_sem_detach_bar1_revoker(struct nv_rs_kms_vblank_sem *s)
 }
 
 /* Imported VRAM cannot be rebound after a deep-S3 GPU reset. Detach any
- * vblank-semaphore controls using it and record the loss so ACCEL reports it. */
+ * vblank-semaphore controls using it so periodic delivery skips them and
+ * DISABLE can release their file handles. */
 static void kms_vblank_sem_fail_imported(struct nv_rs_kms_device *dev,
 					 struct nv_rs_kms_memory *mem)
 {
@@ -10448,7 +10455,6 @@ static void kms_vblank_sem_fail_imported(struct nv_rs_kms_device *dev,
 		s->failed = true;
 		list_del_init(&s->dev_link);
 		atomic_dec(&dev->vblank_sem_count);
-		atomic_inc(&dev->vblank_sem_failed_count);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 }
@@ -10469,8 +10475,6 @@ static void kms_vblank_sem_free(struct nv_rs_kms_vblank_sem *s)
 		list_del_init(&s->dev_link);
 		atomic_dec(&dev->vblank_sem_count);
 	}
-	if (s->failed)
-		atomic_dec(&dev->vblank_sem_failed_count);
 	mutex_unlock(&nv_rs_kms_lock);
 	list_del(&s->file_link);
 	kms_vblank_sem_detach_bar1_revoker(s);
@@ -14929,18 +14933,14 @@ static long nv_rs_modeset_accel_vblank_sem_controls(struct nv_rs_modeset_file *f
 		    nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */))) {
 		kdev = dev->kms_dev;
 		mutex_lock(&nv_rs_kms_lock);
-		if (atomic_read(&kdev->vblank_sem_failed_count) > 0) {
-			rc = -EIO;
-		} else {
-			for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
-				if (!(req[2] & (1u << h)))
-					continue;
-				list_for_each_entry(s, &kdev->vblank_sem_list, dev_link)
-					kms_vblank_sem_write(s, h, kms_head_vblank_count(&kdev->heads[h]), true);
-			}
-			rc = 0;
+		for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+			if (!(req[2] & (1u << h)))
+				continue;
+			list_for_each_entry(s, &kdev->vblank_sem_list, dev_link)
+				kms_vblank_sem_write(s, h, kms_head_vblank_count(&kdev->heads[h]), true);
 		}
 		mutex_unlock(&nv_rs_kms_lock);
+		rc = 0;
 	}
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -15543,7 +15543,7 @@ static void kms_pm_suspend_device(struct nv_rs_kms_device *dev)
 
 			kms_audio_disable_head(dev, hs, false);
 			if (kms_head_needs_quiesce(hs)) {
-				if (kms_hw_detach_head_core(dev, (u32)i)) {
+				if (kms_hw_detach_head_core(dev, (u32)i) == 0) {
 					hs->hw_active = false;
 					hs->hw_detach_pending = false;
 				} else if (hs->hw_dsc_enabled &&
@@ -15789,7 +15789,7 @@ static void kms_pm_resume_clear_ready(struct nv_rs_kms_device *dev)
 	}
 }
 
-static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
+static int kms_pm_resume_device(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry;
 	struct list_head retained_mem;
@@ -15798,7 +15798,7 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 	int i;
 
 	if (!dev || !dev->pm_suspended)
-		return;
+		return 0;
 	INIT_LIST_HEAD(&retained_mem);
 
 	/* A previous resume may have kept a root client whose release was not
@@ -15809,7 +15809,7 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 			pr_warn("nvidia_rs_modeset: pm resume root client 0x%x release unconfirmed, keeping suspended\n",
 				dev->h_client);
 			kms_pm_resume_clear_ready(dev);
-			return;
+			return -EIO;
 		}
 		dev->h_client = 0;
 		kms_pm_resume_clear_ready(dev);
@@ -15847,7 +15847,7 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 					dev->h_client);
 		}
 		kms_pm_resume_clear_ready(dev);
-		return;
+		return -EIO;
 	}
 
 	mutex_lock(&nv_rs_kms_lock);
@@ -15939,6 +15939,7 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 	pr_info("nvidia_rs_modeset: pm resume gpu_id=%u mem total=%u ok=%u fail=%u h_client=0x%x display=%u\n",
 		dev->gpu_id, total, ok, fail, dev->h_client,
 		dev->rm_disp_ready ? 1U : 0U);
+	return 0;
 }
 
 static void kms_pm_suspend_gpu(u32 gpu_id)
@@ -15960,23 +15961,27 @@ static void kms_pm_suspend_gpu(u32 gpu_id)
 		gpu_id, count);
 }
 
-static void kms_pm_resume_gpu(u32 gpu_id)
+static int kms_pm_resume_gpu(u32 gpu_id)
 {
 	struct nv_rs_kms_device *dev;
-	u32 count = 0;
+	u32 count = 0, failed = 0;
+	int rc;
 
 	mutex_lock(&nv_rs_kms_open_lock);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 		if (dev->gpu_id != gpu_id || dev->refcount == 0)
 			continue;
 		mutex_lock(&dev->commit_lock);
-		kms_pm_resume_device(dev);
+		rc = kms_pm_resume_device(dev);
+		if (rc)
+			failed++;
 		mutex_unlock(&dev->commit_lock);
 		count++;
 	}
 	mutex_unlock(&nv_rs_kms_open_lock);
-	pr_info("nvidia_rs_modeset: pm resume gpu_id=%u devices=%u\n",
-		gpu_id, count);
+	pr_info("nvidia_rs_modeset: pm resume gpu_id=%u devices=%u failed=%u\n",
+		gpu_id, count, failed);
+	return failed ? -EIO : 0;
 }
 
 /* Revokes BAR1 KMS/DRM mappings on `gpu_id`. When `include_static` is false (suspend
