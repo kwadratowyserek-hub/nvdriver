@@ -103,6 +103,8 @@ pub(crate) struct PoolFootprint {
     pub gr_global_max_align: u64,
     pub gr_ctx_bytes: u64,
     pub has_display: bool,
+    /// [`fw::InternalVramSpec::stock_reserved_heap`].
+    pub stock_reserved_heap: u64,
 }
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`: GSP-RM's range in a kernel-managed VA space.
 pub(crate) const SPLIT_VAS_START: u64 = 0x1_0000_0000;
@@ -641,6 +643,7 @@ impl Ga10xMem {
             gr_ctx_bytes: pool.gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: pool.has_display,
+            stock_reserved_heap: pool.stock_reserved_heap,
         }) else {
             return Err(ENOSPC);
         };
@@ -1403,7 +1406,7 @@ impl Ga10xMem {
     /// A context buffer: from a lent client-heap chunk ([`Self::spill_add`]) when one has room, else from the area,
     /// but while chunks are lent only above [`Self::ctx_headroom`]: page tables, instance blocks and USERD can go
     /// nowhere else, and context buffers that filled the area failed them (#2489). Not zeroed: the caller zeroes it
-    /// faster itself (`ga10x_objects::alloc_ctx_zeroed`, through the CE scrubber). Free it with [`Self::free`].
+    /// faster itself (`ga10x_objects::alloc_ctx_zeroed`). Free it with [`Self::free`].
     #[inline(never)]
     pub fn alloc_ctx(&mut self, size: u64, align: u64) -> Option<u64> {
         if let Some(pa) = self.spill_alloc(size, align) {
@@ -1429,6 +1432,13 @@ impl Ga10xMem {
     /// Room the area keeps for what only it can hold while context buffers have lent chunks to go to: an eighth.
     pub fn ctx_headroom(&self) -> u64 {
         ((self.int_pages as u64) << 12) / 8
+    }
+
+    /// `[pa, pa + bytes)` lies in the kernel-side area and in the 1:1 BAR1 window ([`Self::zero_through_bar1`]). Not
+    /// [`Self::pt_wc_off`]: that is the permanent mapping for page tables, whose fill does not read back.
+    pub fn area_in_bar1(&self, pa: u64, bytes: u64) -> bool {
+        let end = self.int_top.min(self.bar1_mapped);
+        pa >= self.int_floor && pa <= end && bytes <= end - pa
     }
 
     pub fn any_lent(&self) -> bool {
@@ -1910,9 +1920,10 @@ impl Ga10xMem {
 // ---- BAR1 ----
 
 /// Maps video memory 1:1 into BAR1 under GSP-RM's BAR1 root (2 MiB pages), then checks a word both ways.
-/// On non-ReBAR MMU v2 GPUs (`fw::plan_gsp_dynamic_bar1`), keeps `[0, static_end)` permanently 1:1
-/// (covering GSP-RM reserved low VRAM, `pt_wc`, and a static client prefix) and activates `dyn_bar1`
-/// over `[static_end, vram - 4 KiB)` to map arbitrary physical VRAM addresses across the full VRAM heap.
+/// On non-ReBAR GPUs (`fw::plan_gsp_dynamic_bar1`, both MMU v2 and MMU v3), keeps `[0, static_end)`
+/// permanently 1:1 (covering GSP-RM reserved low VRAM, `pt_wc`, and a static client prefix) and
+/// activates `dyn_bar1` over `[static_end, vram - 4 KiB)` to map arbitrary physical VRAM addresses
+/// across the full VRAM heap (strictly below the v3 2 MiB doorbell slot at `vram`).
 /// When BAR1 stops below the client heap (`client_base >= vram`) the static prefix holds only the
 /// minimum 2 MiB and there is no static client page: the root switch is then verified by the dynamic
 /// BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`, and a failed activation
@@ -1953,12 +1964,16 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
         );
         return Err(EIO);
     }
+    // `Ga10xMem`'s `DynBar1Io::invalidate_bar1` relies on direct-MMIO `Ga10xMem::fb_flush()`,
+    // which returns `EOPNOTSUPP` on `SysmembarFlush::GspControl` chips (GH100 / GB100 / GB102);
+    // keep those chips on the static 1:1 BAR1 window while allowing direct-XAL MMU v3 GPUs (GB20x).
+    let static_only = g.mem.zero_fb || g.mem.flush_mode == fw::SysmembarFlush::GspControl;
     let dyn_plan = fw::plan_gsp_dynamic_bar1(
         vram,
         g.mem.int_top,
         g.mem.client_base,
         g.mem.client_last,
-        g.mem.v3,
+        static_only,
     );
     let static_end = dyn_plan.map_or(vram, |p| p.static_end);
     // `bar1_check(static_end)` needs a client page inside the static prefix. A BAR1 that stops
@@ -2380,7 +2395,7 @@ fn activate_dynamic_bar1(
         fw::bar1_dyn_probe_phys(g.mem.client_base, g.mem.client_last, plan.static_end, vram)
             .ok_or((EINVAL, None))?;
     g.dyn_bar1
-        .init_range(root, pd1, plan.dynamic_va_start, vram, plan.force_64k)
+        .init_range_versioned(root, pd1, plan.dynamic_va_start, vram, plan.force_64k, g.mem.v3)
         .map_err(|_| (ENOMEM, None))?;
     bar1_dyn_check(g, kind, top_pd_pa, root, probe_phys)?;
     crate::ga10x_gsp::note(
@@ -2483,15 +2498,35 @@ impl Ga10xMem {
     /// for any tail at or above `bar1_mapped`, failing closed if any byte cannot be zeroed.
     #[inline(never)]
     pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        self.zero_with(phys, bytes, |at, len| self.fill(at, 0, len))
+    }
+
+    /// [`Self::zero`] without the slow BAR0 window: an error when BAR1 does not show all of the range or cannot be
+    /// mapped. A part of it may be zeroed then.
+    #[inline(never)]
+    pub fn zero_through_bar1(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        self.zero_with(phys, bytes, |_, _| Err(EIO))
+    }
+
+    /// Zeroes through BAR1, and what that cannot do with `other`.
+    #[inline(always)]
+    fn zero_with(
+        &self,
+        phys: u64,
+        bytes: u64,
+        other: impl FnMut(u64, u64) -> Result<(), i32>,
+    ) -> Result<(), i32> {
         fw::zero_vram_range(
             phys,
             bytes,
             self.bar1_mapped,
             EINVAL,
+            // SAFETY: `regs.0` is the live PCI adapter handle; the call checks the range against BAR1.
             |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
-            |at, len| self.fill(at, 0, len),
+            other,
         )
     }
+
     // ---- VA spaces the kernel side manages ----
 
     /// The page directories of a new kernel-managed VA space down to the PD0 that covers GSP-RM's reserved range,
@@ -5593,7 +5628,6 @@ mod tests {
         // SAFETY: as above.
         unsafe { fixture_bar1_read_fails(0) };
         mem.flush_pt_writes().unwrap();
-        mem.pt_wc = false;
         // SAFETY: a fixture switch without arguments.
         unsafe { fixture_gsp_regs(false) };
     }

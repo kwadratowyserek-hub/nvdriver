@@ -26,6 +26,7 @@
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
+#include "modeset_iface_exports.h"
 #include "uvm_node.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice, bool named);
@@ -34,6 +35,7 @@ extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
 extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
+extern void nv_rs_gpu_pm_system_slept(void *storage);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern void nv_rs_gpu_pm_resume_fail(void *storage);
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -62,7 +64,6 @@ extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id, u32 preserve_session);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
-extern bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -249,7 +250,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     info.vendor = pdev->vendor; info.device = pdev->device;
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
-    if (error) goto fail_lease;
+    if (error) {
+        /* Nothing else says why the GPU stays unbound, e.g. -19 for a PCI ID not in the product table. */
+        dev_warn(&pdev->dev, "nvdriver: GPU %04x:%04x (subsystem %04x:%04x, boot0 0x%08x) not bound: error %d\n",
+                 info.vendor, info.device, info.subvendor, info.subdevice, info.boot0, error);
+        goto fail_lease;
+    }
     if (nv_rs_acpi_power_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register ACPI power notifier\n");
     error = nv_rs_gpu_owner_register_open(owner);
@@ -425,6 +431,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",
@@ -1274,6 +1281,8 @@ static int nv_rs_pm_system_resume(struct device *dev)
 
     if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
         return nv_rs_pm_resume_saved(dev, pdev, owner);
+    if (owner)
+        nv_rs_gpu_pm_system_slept(nv_rs_gpu_owner_state(owner));
     error = nv_rs_pm_do_resume(dev);
 
     nv_rs_gate_open(dev);
