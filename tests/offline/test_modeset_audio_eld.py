@@ -42,11 +42,6 @@ class ModesetAudioEldTests(unittest.TestCase):
                 "static u32 kms_set_dp_audio_mute_gsp(",
                 "static u32 kms_set_dfp_audio_enable_gsp(",
                 "static u32 kms_set_eld_audio_caps_gsp(",
-                "static u32 kms_send_hdmi_packet_gsp(",
-                "static u32 kms_set_hdmi_gcp_gsp(",
-                "static u32 kms_send_hdmi_avi_gsp(",
-                "static bool nvdisp_fourcc_is_10bpc(",
-                "static bool ca_use_rgb8(",
                 "static void kms_audio_disable_head(",
                 "static void kms_audio_enable_head(",
             )
@@ -69,18 +64,7 @@ typedef uint32_t u32;
 #define NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS             0x00731144U
 #define NV0073_CMD_DFP_SET_AUDIO_ENABLE               0x00731150U
 #define NV0073_CMD_DP_SET_AUDIO_MUTESTREAM            0x00731359U
-#define NV0073_CMD_SPECIFIC_SET_OD_PACKET             0x00730288U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
-#define NV_FOURCC(a, b, c, d) \
-    ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
-#define NV_DRM_FMT_ABGR2101010 NV_FOURCC('A', 'B', '3', '0')
-#define NV_DRM_FMT_XBGR2101010 NV_FOURCC('X', 'B', '3', '0')
-#define NV_DRM_FMT_ARGB2101010 NV_FOURCC('A', 'R', '3', '0')
-#define NV_DRM_FMT_XRGB2101010 NV_FOURCC('X', 'R', '3', '0')
-#define NV_DRM_FMT_ABGR16161616F NV_FOURCC('A', 'B', '4', 'H')
-#define NV_DRM_FMT_XBGR16161616F NV_FOURCC('X', 'B', '4', 'H')
-static bool ca_rgb8;
-static bool ca_multi;
 #define pr_info(...) do {} while (0)
 #define pr_warn_ratelimited(...) do {} while (0)
 
@@ -113,13 +97,11 @@ struct nv_rs_kms_head_state {
 };
 struct nv_rs_kms_device {
     u32 h_client;
-    u32 ca_boot_dpy;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
 struct nv_rs_kms_head_commit {
     u32 dpy_id;
     u32 connector_type;
-    u32 fb_format;
     u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
     u8  audio_eld_len;
     u8  audio_max_freq;
@@ -239,32 +221,24 @@ int main(void)
     call_count = 0; pm_refcount = 0; hda_puts = 0;
     kms_audio_enable_head(&dev, 0, &hs, &commit);
     assert(hs.hw_audio_active);
-    /* HDMI enable pushes AVI InfoFrame + GCP (color depth), then unmutes audio
-     * and writes the ELD: four RM controls in that order. */
-    assert(call_count == 4);
+    assert(call_count == 2);
     assert(pm_refcount == 0 && hda_puts == 1);
-    /* Call 0: AVI InfoFrame (OD packet, 60B). */
-    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_OD_PACKET);
-    assert(calls[0].size == 60U);
-    /* Call 1: GCP (OD packet, 60B), 8 bpc by default (fb_format 0). */
-    assert(calls[1].cmd == NV0073_CMD_SPECIFIC_SET_OD_PACKET);
-    assert(calls[1].size == 60U);
-    /* Call 2: HDMI unmute (0x00730275, 12B, dpy=+4, mute=+8=0). */
-    assert(calls[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
-    assert(calls[2].size == 12U);
-    assert(rd32(calls[2].payload + 4) == 0x00000100U);
-    assert(calls[2].payload[8] == 0U);
-    /* Call 3: SET_ELD_AUDIO_CAPS (0x00731144, 120B) while HDA PM active. */
-    assert(calls[3].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
-    assert(calls[3].size == 120U);
-    assert(calls[3].pm_active_at_call == 1);
-    assert(rd32(calls[3].payload + 0x00) == 0U);
-    assert(rd32(calls[3].payload + 0x04) == 0x00000100U);
-    assert(rd32(calls[3].payload + 0x08) == 96U);
-    assert(memcmp(calls[3].payload + 0x0c, eld, 96U) == 0);
-    assert(rd32(calls[3].payload + 0x6c) == 7U);
-    assert(rd32(calls[3].payload + 0x70) == 3U); /* PD=1 | ELDV=1 */
-    assert(rd32(calls[3].payload + 0x74) == 0U); /* deviceEntry=0 */
+    /* Call 0: HDMI unmute (0x00730275, 12B, dpy=+4, mute=+8=0). */
+    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
+    assert(calls[0].size == 12U);
+    assert(rd32(calls[0].payload + 4) == 0x00000100U);
+    assert(calls[0].payload[8] == 0U);
+    /* Call 1: SET_ELD_AUDIO_CAPS (0x00731144, 120B) while HDA PM active. */
+    assert(calls[1].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(calls[1].size == 120U);
+    assert(calls[1].pm_active_at_call == 1);
+    assert(rd32(calls[1].payload + 0x00) == 0U);
+    assert(rd32(calls[1].payload + 0x04) == 0x00000100U);
+    assert(rd32(calls[1].payload + 0x08) == 96U);
+    assert(memcmp(calls[1].payload + 0x0c, eld, 96U) == 0);
+    assert(rd32(calls[1].payload + 0x6c) == 7U);
+    assert(rd32(calls[1].payload + 0x70) == 3U); /* PD=1 | ELDV=1 */
+    assert(rd32(calls[1].payload + 0x74) == 0U); /* deviceEntry=0 */
 
     /* HDMI power-off disable: SET_ELD_AUDIO_CAPS(ctrl=0,len=0) -> HDMI mute=1. */
     call_count = 0;
@@ -970,9 +944,8 @@ int main(void)
             extract_function(src, sig)
             for sig in (
                 "static bool kms_wait_core_idle_gsp(",
-                "static u32 kms_send_hdmi_packet_gsp(",
-                "static u32 kms_set_hdmi_gcp_gsp(",
-                "static u32 kms_send_hdmi_avi_gsp(",
+                "static u32 kms_set_od_packet_gsp(",
+                "static void kms_send_hdmi_packets_gsp(",
             )
         )
         harness = r"""
@@ -1020,37 +993,21 @@ int main(void)
     polls = 0; status = 0x56U;
     assert(!kms_wait_core_idle_gsp(&dev) && polls == 1U);
 
-    /* AVI InfoFrame: 17 bytes, v2 header 0x82 0x02 0x0d, checksum 0x6f. */
-    status = 0; npkt = 0;
-    assert(kms_send_hdmi_avi_gsp(&dev, 0x400U) == 0U && npkt == 1U);
+    status = 0;
+    kms_send_hdmi_packets_gsp(&dev, 0x400U, 2U);
+    assert(npkt == 2U && !warnings);
     memcpy(h, pkt[0], sizeof(h));
-    assert(h[0] == 0 && h[1] == 0x400U && h[2] == 1U && h[3] == 17U);
-    assert(!memcmp(pkt[0] + 0x15, avi_head, 4));
+    assert(h[0] == 0 && h[1] == 0x400U && h[2] == 1U && h[3] == 17U && h[4] == 2U);
+    assert(!pkt[0][0x14] && !memcmp(pkt[0] + 0x15, avi_head, 4));
     for (i = 0; i < 17U; i++)
         sum += pkt[0][0x15 + i];
     assert(sum == 0);
+    memcpy(h, pkt[1], sizeof(h));
+    assert(h[3] == 10U && h[4] == 2U && !memcmp(pkt[1] + 0x15, "\x03\0\0\x10", 4));
 
-    /* GCP, 8 bpc: Set_AVMUTE clear (0x10), CD = 0x4. */
-    npkt = 0; status = 0;
-    assert(kms_set_hdmi_gcp_gsp(&dev, 0x400U, false, false) == 0U && npkt == 1U);
-    memcpy(h, pkt[0], sizeof(h));
-    assert(h[3] == 10U); /* GCP packet length = 10 bytes */
-    assert(pkt[0][0x15 + 3] == 0x10U && pkt[0][0x15 + 4] == 0x04U);
-
-    /* GCP, 10 bpc: CD = 0x5 carries the color depth the head is programmed for. */
-    npkt = 0; status = 0;
-    assert(kms_set_hdmi_gcp_gsp(&dev, 0x400U, false, true) == 0U && npkt == 1U);
-    assert(pkt[0][0x15 + 4] == 0x05U);
-
-    /* GCP, muted: Set_AVMUTE enable (0x01). */
-    npkt = 0; status = 0;
-    assert(kms_set_hdmi_gcp_gsp(&dev, 0x400U, true, false) == 0U && npkt == 1U);
-    assert(pkt[0][0x15 + 3] == 0x01U);
-
-    /* A refused RM control propagates its status. */
     npkt = 0; status = 0x1fU;
-    assert(kms_send_hdmi_avi_gsp(&dev, 0x400U) == 0x1fU);
-    assert(warnings == 0U);
+    kms_send_hdmi_packets_gsp(&dev, 0x400U, 0);
+    assert(npkt == 2U && warnings == 1U);
     return 0;
 }
 """

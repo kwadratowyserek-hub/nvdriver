@@ -251,6 +251,7 @@ struct nv_rs_modeset_file {
     struct mutex lock;
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
     struct list_head vblank_sems;
+    int event_wq;
 };
 struct nv_rs_kms_vblank_sem_data_one_head {
     u32 request_counter_accel;
@@ -259,7 +260,10 @@ struct nv_rs_kms_vblank_sem_data_one_head {
     u32 semaphore;
     u64 vblank_count;
 };
+static unsigned failure_wakes;
+#define wake_up_interruptible(wq) ((void)(wq), ++failure_wakes)
 struct nv_rs_kms_vblank_sem {
+    struct nv_rs_modeset_file *owner_file;
     struct list_head dev_link;
     struct list_head file_link;
     struct nv_rs_kms_device *kms_dev;
@@ -565,11 +569,12 @@ int main(void)
             kdev.vblank_sem_list.next, struct nv_rs_kms_vblank_sem, dev_link);
 
         kms_vblank_sem_fail_imported(&kdev, failed->mem);
+        assert(failure_wakes == 1 && failed->owner_file == &file_a);
         assert(failed->failed && failed->data == NULL &&
                list_empty(&kdev.vblank_sem_list));
         assert(atomic_read(&kdev.vblank_sem_count) == 0);
     }
-    assert(disable_one(&file_a, 1, h1) == 0);
+    assert(disable_one(&file_a, 1, h1) == -EIO);
     assert(live_allocs == 0);
     assert(enable_one(&file_a, 1, 0, &h1) == 0 && h1 == 1u);
     assert(disable_one(&file_a, 1, h1) == 0 && live_allocs == 0);
