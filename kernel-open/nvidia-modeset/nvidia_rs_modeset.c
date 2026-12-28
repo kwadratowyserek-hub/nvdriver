@@ -5384,6 +5384,7 @@ static void kms_disown_memory(struct nv_rs_kms_device *dev,
 		return;
 	}
 	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
+	mutex_lock(&dev->pm_mem_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	if (!entry->disowned) {
 		list_del_init(&entry->link);
@@ -5407,6 +5408,7 @@ static void kms_disown_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&dev->pm_mem_lock);
 }
 
 /* ---- NvDisplay Core / Window / CursorImm hardware pushbuffer commit (REA 580.178.04) ---- */
@@ -15394,6 +15396,10 @@ static struct nv_rs_modeset_rm_ops_layout nv_rs_rm_ops;
 
 /* ---- Deep-S3 suspend/resume of an open KMS device ---- */
 
+/* Keep this allocation separate from kms_alloc_memory: resume must preserve
+ * the existing entry and slot, request PAGE_64K instead of GPU_CACHEABLE_NO,
+ * and fail when BAR1 is unavailable. The fresh allocation path publishes a
+ * new handle under the revoke epoch and may fall back to sysmem. */
 static int kms_rebind_vram_entry(struct nv_rs_kms_device *dev,
 				 struct nv_rs_kms_mem_entry *entry)
 {
@@ -15748,6 +15754,7 @@ static void kms_pm_suspend_device(struct nv_rs_kms_device *dev)
 				u32 dpy = hs->hw_dpy_id;
 
 				kms_dp_mark_dsc_cleanup(dev, dpy, dpy, dpy);
+				dev->dsc_pending_power_off_mask |= dpy;
 				hs->hw_dsc_enabled = false;
 			}
 		}
@@ -15975,6 +15982,7 @@ static int kms_pm_resume_device(struct nv_rs_kms_device *dev)
 	struct list_head retained_mem;
 	unsigned long flags;
 	u32 total = 0, ok = 0, fail = 0;
+	bool retry_local = false;
 	int i;
 
 	if (!dev || !dev->pm_suspended)
@@ -15993,6 +16001,19 @@ static int kms_pm_resume_device(struct nv_rs_kms_device *dev)
 		}
 		dev->h_client = 0;
 		kms_pm_resume_clear_ready(dev);
+		mutex_lock(&dev->pm_mem_lock);
+		list_for_each_entry(entry, &dev->mem_list, link) {
+			if (entry->mem.bar1_cookie)
+				nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
+			entry->mem.bar1_cookie = 0;
+			entry->mem.bar1_phys = 0;
+			entry->mem.rm_mem_handle = 0;
+			entry->mem.rm_ctxdma_handle = 0;
+			entry->unconfirmed_ctxdma_handle = 0;
+			entry->scanout_vram_valid = 0;
+			entry->mem.bar1_revoked = true;
+		}
+		mutex_unlock(&dev->pm_mem_lock);
 	}
 
 	/* The GPU has restarted and the old display client is gone. */
@@ -16105,11 +16126,14 @@ static int kms_pm_resume_device(struct nv_rs_kms_device *dev)
 			mutex_lock(&entry->mem.bar1_lock);
 			entry->mem.bar1_revoked = true;
 			mutex_unlock(&entry->mem.bar1_lock);
-			if (entry->mem.is_vidmem)
-				kms_vblank_sem_fail_imported(dev, &entry->mem);
+			retry_local = true;
 		}
 	}
 	mutex_unlock(&dev->pm_mem_lock);
+
+	/* Retry through the existing root-release path before reusing slots. */
+	if (retry_local)
+		return -EIO;
 
 	if (dev->rm_open) {
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(

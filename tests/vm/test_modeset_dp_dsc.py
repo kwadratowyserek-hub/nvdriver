@@ -2918,6 +2918,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
+    u32 suspended_client;
     int scanout_bind_lock, commit_lock, pm_mem_lock, retained_mem_lock, dp_aux_lock[32];
     struct list_head retained_mem_list;
 }};
@@ -3656,6 +3657,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
+    u32 suspended_client;
     mutex_t scanout_bind_lock, commit_lock, pm_mem_lock, dp_aux_lock[32];
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;

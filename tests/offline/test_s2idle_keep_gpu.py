@@ -81,11 +81,11 @@ static bool asleep; static int save_result, d3_error, power_error, restore_error
 static void nv_rs_modeset_notify_suspend(u32 id, u32 preserve) { (void)id; (void)preserve; --displays; }
 static int nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; return display_resume_result; }
 static bool pending, runtime_off, runtime_suspended;
-static unsigned attempts, reconciled;
+static unsigned retry_attempts, reconciled;
 #define nv_rs_gpu_owner_display_resume_pending(o) ((void)(o), pending)
-#define nv_rs_gpu_owner_display_resume_attempts(o) ((void)(o), attempts)
+#define nv_rs_gpu_owner_display_resume_attempts(o) ((void)(o), retry_attempts)
 #define nv_rs_gpu_owner_set_display_resume_pending(o, v) ((void)(o), pending = (v))
-#define nv_rs_gpu_owner_set_display_resume_attempts(o, v) ((void)(o), attempts = (v))
+#define nv_rs_gpu_owner_set_display_resume_attempts(o, v) ((void)(o), retry_attempts = (v))
 #define nv_rs_gpu_pm_is_runtime_suspended(g) ((void)(g), runtime_suspended)
 #define device_lock(d) ((void)(d))
 #define device_unlock(d) ((void)(d))
@@ -161,7 +161,7 @@ static int nv_rs_pm_do_resume(struct device *d) { (void)d; assert(gate_closed); 
 MAIN = r"""
 static void reset(void) {
     s2idle_keep_gpu = 1; active = in_use = bound = true; supplied = 1; suspended = lost = stopped = false;
-    pending = runtime_suspended = false; attempts = reconciled = 0;
+    pending = runtime_suspended = false; retry_attempts = reconciled = 0;
     sleep_save_vram = 0; asleep = false; save_result = d3_error = power_error = restore_error = displays = display_resume_result = 0;
     late_save = kept = channels_off = mappings_away = gone = false;
     pm_suspend_target_state = PM_SUSPEND_TO_IDLE; saves = save_error = teardowns = resumes = slept = 0;
@@ -295,17 +295,17 @@ int main(void) {
     /* The worker must defer while runtime suspended, then retry a failed
      * session and reconcile PM only after a successful recovery. */
     retry_dev = &pdev.dev;
-    assert(pending && !attempts);
+    assert(pending && !retry_attempts);
     runtime_suspended = true;
     nv_rs_pm_display_retry_fn(NULL);
-    assert(pending && !attempts && !runtime_off && !reconciled);
+    assert(pending && !retry_attempts && !runtime_off && !reconciled);
     runtime_suspended = false;
     queued = 0;
     nv_rs_pm_display_retry_fn(NULL);
-    assert(pending && attempts == 1 && queued == 1 && !runtime_off && !reconciled);
+    assert(pending && retry_attempts == 1 && queued == 1 && !runtime_off && !reconciled);
     display_resume_result = 0;
     nv_rs_pm_display_retry_fn(NULL);
-    assert(!pending && !attempts && !runtime_off && reconciled == 1);
+    assert(!pending && !retry_attempts && !runtime_off && reconciled == 1);
     /* not without a program, and not when the save fails */
     TORN_DOWN((sleep_save_vram = 1, supplied = 0, in_use = false));
     TORN_DOWN((sleep_save_vram = 1, supplied = 0, save_result = -EIO));
@@ -479,6 +479,81 @@ int main(void) {
 
 
 class S2idleKeepGpu(unittest.TestCase):
+    def test_failed_head_replay(self) -> None:
+        source = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text()
+        start = source.index("static int nv_rs_drm_replay(")
+        replay = source[start:source.index("\n}", source.index("static int nv_rs_drm_cb_gpu_resume(", start)) + 2]
+        start = source.index("if (crtc_state && crtc_state->active &&\n\t    READ_ONCE(nv_dev->replay_state)")
+        report = source[start:source.index(";", start) + 1]
+        fixture = r"""
+#define EDEADLK 35
+struct drm_modeset_acquire_ctx { int unused; };
+struct drm_crtc { int unused; };
+struct drm_crtc_state { bool active, mode_changed; };
+typedef struct {
+    struct drm_modeset_acquire_ctx *acquire_ctx;
+    bool allow_modeset;
+} nv_rs_drm_atomic_state_t;
+static nv_rs_drm_atomic_state_t transaction;
+static struct drm_crtc_state head = { .active = true };
+static struct drm_device {
+    nv_rs_drm_atomic_state_t *replay_state;
+    int replay_error;
+    bool replay_on_resume;
+} device = { .replay_on_resume = true };
+static int failure, notifications;
+#define to_nv_drm_dev(d) (d)
+#define nv_rs_drm_get_modeset_dev(id) (&device)
+#define drm_dev_enter(d, i) (*(i) = 0, true)
+#define drm_dev_exit(i) ((void)(i))
+#define drm_dev_put(d) ((void)(d))
+#define drm_kms_helper_poll_enable(d) ((void)(d))
+#define drm_kms_helper_hotplug_event(d) (++notifications)
+#define drm_modeset_acquire_init(...) ((void)0)
+#define drm_modeset_lock_all_ctx(...) 0
+#define drm_modeset_backoff(...) ((void)0)
+#define drm_modeset_drop_locks(...) ((void)0)
+#define drm_modeset_acquire_fini(...) ((void)0)
+#define drm_atomic_helper_duplicate_state(...) (&transaction)
+#define drm_atomic_state_put(...) ((void)0)
+#define IS_ERR(s) false
+#define PTR_ERR(s) (-EIO)
+#define for_each_new_crtc_in_state(s, c, cs, i) \
+    for ((c) = NULL, (cs) = &head, (i) = 0; (i) < 1; ++(i))
+static void flush(nv_rs_drm_atomic_state_t *state, int commit_rc)
+{
+    struct drm_device *nv_dev = &device;
+    struct drm_crtc_state *crtc_state = &head;
+    bool kms = true;
+""" + report + r"""
+}
+static int drm_atomic_commit(nv_rs_drm_atomic_state_t *state)
+{
+    assert(head.mode_changed);
+    flush(state, failure);
+    flush(state, 0);
+    return 0;
+}
+"""
+        main = r"""
+int main(void)
+{
+    failure = -EIO;
+    assert(nv_rs_drm_cb_gpu_resume(1) == -EIO);
+    assert(device.replay_on_resume && !notifications && !device.replay_state);
+    failure = 0;
+    assert(nv_rs_drm_cb_gpu_resume(1) == 0);
+    assert(!device.replay_on_resume && notifications == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory, "test")
+            source_file = program.with_suffix(".c")
+            source_file.write_text(PRELUDE.split("struct kernel_param")[0] + fixture + replay + main)
+            subprocess.run([*cc_cmd(), "-std=c2x", str(source_file), "-o", str(program)], check=True)
+            run_probe(program, "failed_head_replay")
+
     def test_deep_resume_rebind(self) -> None:
         source = (ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c").read_text()
         rebind = source[source.index("static int kms_rebind_vram_entry("):
@@ -519,6 +594,7 @@ struct nv_rs_kms_device {
              bool display_present; u64 bar0_phys; } caps;
     struct { int crc_notifier_ready, crc_notifier_ctxdma, vblank_irq_slot, vblank_irq_armed; } heads[1];
 };
+static int nv_rs_kms_lock;
 static bool incomplete, bind_failed;
 static int releases, slots, sessions;
 #define pr_warn(...) ((void)0)
@@ -581,6 +657,11 @@ int main(void)
     assert(kms_pm_resume_device(&dev) == -EIO && entry.mem.bar1_revoked);
     assert(releases == 1 && slots == 2 && entry.fb_slot == 2);
     assert(entry.unconfirmed_ctxdma_handle == 202 && entry.mem.rm_mem_handle == 102);
+    assert(dev.pm_suspended);
+    bind_failed = false;
+    assert(kms_pm_resume_device(&dev) == 0 && !dev.pm_suspended);
+    assert(entry.mem.rm_ctxdma_handle == 202 && !entry.mem.bar1_revoked);
+    assert(!entry.unconfirmed_ctxdma_handle && slots == 2);
     return 0;
 }
 """

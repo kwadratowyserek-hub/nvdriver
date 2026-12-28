@@ -462,6 +462,9 @@ struct nv_rs_drm_device {
 	u32 num_connectors;
 	bool mode_config_inited;
 	bool replay_on_resume;
+	/* Synchronous replay holds all modeset locks through the commit tail. */
+	nv_rs_drm_atomic_state_t *replay_state;
+	int replay_error;
 	bool is_placeholder;
 	bool removing;
 	/* GEM objects of this device (nv_rs_gem_track), so the GPU's removal can take each off its KMS memory. */
@@ -5108,6 +5111,10 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
+	if (crtc_state && crtc_state->active &&
+	    READ_ONCE(nv_dev->replay_state) == state && !nv_dev->replay_error)
+		nv_dev->replay_error = kms ? commit_rc : -EIO;
+
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (crtc_state->async_flip && commit_rc == 0)
@@ -6124,7 +6131,12 @@ retry:
 		if (cs->active)
 			cs->mode_changed = true;
 	}
+	to_nv_drm_dev(dev)->replay_error = 0;
+	WRITE_ONCE(to_nv_drm_dev(dev)->replay_state, state);
 	rc = drm_atomic_commit(state);
+	WRITE_ONCE(to_nv_drm_dev(dev)->replay_state, NULL);
+	if (!rc && to_nv_drm_dev(dev)->replay_error)
+		rc = -EIO;
 	drm_atomic_state_put(state);
 out:
 	if (rc == -EDEADLK) {
