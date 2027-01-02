@@ -3425,7 +3425,11 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   one that computes.
   With `1`, a GPU without a CUDA program is torn down as before, also when a graphics program uses it; with `2` it is
   saved whatever uses it. With either, a GPU is torn down while
-  video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
+  video memory is exported to another device as a dma-buf (RM exports; for the PRIME path of the DRM driver only while an
+  importer holds a live DMA mapping, `mapped > 0`, since CPU mmaps do not count: user tasks are frozen and `sleep_copy`
+  restores VRAM/BAR1 in place). Before the final save check the driver blocks new dma-buf mappings of that GPU and keeps
+  the block through the save and D3hot; the block is removed on a successful resume or restore, or when the save is
+  refused or fails. A GPU
   with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
   is torn down. On resume or restore the driver opens the entry gate (SD-39) before user tasks run again.
   If hibernation stops after the snapshot, the saved GPU stays off until the post-hibernation notifier runs.
