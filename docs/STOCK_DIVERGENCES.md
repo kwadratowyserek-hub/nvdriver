@@ -3412,9 +3412,9 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
   (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
   revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
-- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM, AD10x
-  with the 615 one) the programs are paused, their video memory and all of the kernel side's area are copied to system
-  memory, and GSP-RM saves itself. Free memory is left out, as in stock. The driver hands free memory out as zeroed, so
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM, non-GMC
+  GA10x with the 580 one, AD10x with the 615 one) the programs are paused, their video memory and all of the kernel side's
+  area are copied to system memory, and GSP-RM saves itself. Free memory is left out, as in stock. The driver hands free memory out as zeroed, so
   it queues the zero of the free heap again after the sleep. The system memory is reserved before the programs are
   frozen, with room for 256 MiB that they allocate until then. When they allocate more, the sleep is refused with
   `EBUSY` before any device suspends; the next one has room for it. That holds also when `s2idle_keep_gpu=1` would
