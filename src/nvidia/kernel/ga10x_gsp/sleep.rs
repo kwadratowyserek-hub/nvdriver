@@ -72,6 +72,12 @@ impl Ga10xGsp {
                 || (self.fw_family == GspFirmwareChipFamily::Ga10x && !self.gmc))
     }
 
+    /// Whether an idle sleep (rtd3_idle) may save this GPU as well. Non-GMC GA10x is whole-system sleep only so far:
+    /// its idle sleep keeps the old behaviour, so it is not taken here.
+    pub(crate) fn idle_sleep_supported(&self) -> bool {
+        self.sleep_supported() && !(self.fw_family == GspFirmwareChipFamily::Ga10x && !self.gmc)
+    }
+
     /// GSP-RM can save itself and boot from there.
     fn saves_itself(&self) -> bool {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::{Ad10x, Ga10x};
@@ -412,6 +418,16 @@ mod tests {
     fn fsp_gpus_and_ad10x_with_615_sleep_whole() {
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
+        for (gmc, family, idle) in [
+            (false, Family::Ga10x, false),
+            (true, Family::Ga10x, false),
+            (false, Family::Ad10x, false),
+            (true, Family::Ad10x, true),
+            (false, Family::Gb20x, true),
+        ] {
+            (gsp.gmc, gsp.fw_family) = (gmc, family);
+            assert_eq!(gsp.idle_sleep_supported(), idle, "idle {gmc}, {family:?}");
+        }
         for (gmc, family, saves, sleeps) in [
             (false, Family::Tu10x, true, false),
             (false, Family::Ga10x, true, true),
